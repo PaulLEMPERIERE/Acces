@@ -262,12 +262,22 @@ const CONFIG = {
 
 /* ===================================================================== */
 const $ = id => document.getElementById(id);
-// Statut bandes d'accès d'après le libellé de zone :
-// "-" → interdit · "*" → autorisé · sinon → non codé
-function accessStatus(lib){
-  if (!lib) return "autre";
-  if (lib.includes("-")) return "interdit";
-  if (lib.includes("*")) return "autorise";
+// Statut bandes d'accès d'après le code de zone du plan de détail :
+// "-" → interdit (ex. UM5-1L35) · "*" → autorisé (ex. UP12*2L50) · sinon → non codé
+// Le symbole peut se trouver dans `libelle` ou `libelong` selon le versement GPU.
+function accessStatus(props){
+  if (!props) return "autre";
+  const candidates = [props.libelle, props.libelong].filter(Boolean);
+  for (const s of candidates){
+    // Cherche un token du type ZONE[-*]détail (UM5-1L35, UP12*2L50…)
+    const m = s.match(/[A-Z]{1,4}\d{0,2}[a-z]?([\-\*])\d?L?\d*/);
+    if (m) return m[1] === "-" ? "interdit" : "autorise";
+    // Repli : libellé compact contenant directement le symbole
+    if (/^[A-Z0-9]/.test(s) && !s.includes(" ")){
+      if (s.includes("-")) return "interdit";
+      if (s.includes("*")) return "autorise";
+    }
+  }
   return "autre";
 }
 
@@ -307,7 +317,7 @@ async function loadOverlay(){
     const r = await fetch(url);
     if (!r.ok) throw new Error(r.status);
     const gj = await r.json();
-    const feats = (gj.features||[]).filter(f => accessStatus(f.properties?.libelle) === "interdit");
+    const feats = (gj.features||[]).filter(f => accessStatus(f.properties) === "interdit");
     if (feats.length){
       L.geoJSON({type:"FeatureCollection",features:feats}, {
         style:roseStyle, interactive:false
@@ -385,9 +395,10 @@ async function diagnose(lon, lat, addrProps){
     if (parc) resultGroup.addLayer(L.geoJSON(parc, {style:parcStyle}));
 
     let verdict, lib = zone?.properties?.libelle || "—";
+    if (zone) console.log("Propriétés de la zone GPU :", zone.properties);
     if (!zr.features?.length || !inBM) verdict = "out";
     else {
-      const st = accessStatus(lib);
+      const st = accessStatus(zone?.properties);
       verdict = st === "interdit" ? "win" : (st === "autorise" ? "no" : "other");
     }
 
