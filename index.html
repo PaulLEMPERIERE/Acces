@@ -249,15 +249,29 @@ const CONFIG = {
           "d'accès » du PLUi ne couvre ce point : elle n'est pas visée par " +
           "l'interdiction contestée. Vérifiez le règlement de zone pour connaître les " +
           "conditions de desserte applicables.",
+  TXT_OTHER_SPR: "Votre adresse se situe bien dans Bordeaux Métropole, mais dans un " +
+          "secteur régi par un règlement patrimonial propre (ZPPAUP du centre de " +
+          "Bordeaux) et non par le zonage du PLUi. L'interdiction contestée ne s'y " +
+          "appliquait pas : le jugement ne change rien pour ce secteur.",
   TXT_OUT: "Cette adresse ne se situe pas dans le périmètre du PLUi de Bordeaux Métropole. " +
            "Le jugement ne concerne pas ce territoire.",
 
   MAP_CENTER: [44.8578, -0.5717],
   MAP_ZOOM: 11,
-  OVERLAY_MIN_ZOOM: 13,   // charge la « carte rose » à partir de ce zoom
   WFS: "https://data.geopf.fr/wfs/ows",
   APICARTO: "https://apicarto.ign.fr/api",
-  BAN: "https://api-adresse.data.gouv.fr/search/"
+  // Géocodage : Géoplateforme en priorité, ancien service BAN en repli
+  GEOCODE: ["https://data.geopf.fr/geocodage/search/",
+            "https://api-adresse.data.gouv.fr/search/"],
+  REVERSE: ["https://data.geopf.fr/geocodage/reverse/",
+            "https://api-adresse.data.gouv.fr/reverse/"],
+  // Codes INSEE des 28 communes de Bordeaux Métropole : le test d'appartenance
+  // se fait sur la commune (et non sur la présence d'une zone PLUi), car le
+  // centre de Bordeaux est un trou dans le zonage (secteur régi par la ZPPAUP).
+  COMMUNES: ["33003","33004","33013","33032","33039","33056","33063","33065",
+             "33069","33075","33096","33119","33162","33167","33192","33200",
+             "33249","33273","33281","33312","33318","33376","33434","33449",
+             "33487","33519","33522","33550"]
 };
 
 /* ===================================================================== */
@@ -270,6 +284,31 @@ const isBandePsc = p => !!p && p.partition === CONFIG.PARTITION &&
   (String(p.typepsc) === "28" || /bande d'acc/i.test(p.libelle || ""));
 const pscTxt = p => (p.txt || "").trim().toUpperCase();
 
+/* Géocodage avec bascule automatique entre services */
+async function geocode(q, limit){
+  for (const base of CONFIG.GEOCODE){
+    try{
+      const r = await fetch(base + "?limit=" + limit + "&lat=44.85&lon=-0.58&q=" + encodeURIComponent(q));
+      if (!r.ok) continue;
+      const d = await r.json();
+      if (d.features) return d.features;
+    }catch(e){ console.warn("Géocodage indisponible sur", base, e); }
+  }
+  return [];
+}
+async function reverseCitycode(lon, lat){
+  for (const base of CONFIG.REVERSE){
+    try{
+      const r = await fetch(base + "?lon=" + lon + "&lat=" + lat);
+      if (!r.ok) continue;
+      const d = await r.json();
+      const p = d.features?.[0]?.properties;
+      if (p?.citycode) return { citycode: p.citycode, city: p.city };
+    }catch(e){ console.warn("Reverse indisponible sur", base, e); }
+  }
+  return null;
+}
+
 /* ---------- Carte ---------- */
 const map = L.map("map", { zoomControl:true }).setView(CONFIG.MAP_CENTER, CONFIG.MAP_ZOOM);
 L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
@@ -279,68 +318,72 @@ L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
 
 const overlayGroup = L.layerGroup().addTo(map);   // carte rose (WFS par emprise)
 const resultGroup  = L.layerGroup().addTo(map);   // parcelle + zone du point testé
-const loadedKeys = new Set();
 
-const roseStyle = { color:"#D6336C", weight:1, fillColor:"#D6336C", fillOpacity:.28 };
+const roseStyle = { color:"#D6336C", weight:.6, opacity:.5, fillColor:"#D6336C", fillOpacity:.16 };
 const zoneStyleWin = { color:"#1F7A4D", weight:2, dashArray:"6 4", fillColor:"#1F7A4D", fillOpacity:.10 };
 const zoneStyleNo  = { color:"#4C5668", weight:2, dashArray:"6 4", fillOpacity:.05 };
 const parcStyle = { color:"#182130", weight:3, fillOpacity:0 };
 
-/* Chargement de la « carte rose » sur l'emprise visible (WFS GPU) */
+/* Chargement unique de toutes les zones « bande d'accès interdite » du PLUi.
+   Paginé (5000 objets max par requête WFS), dédupliqué par gid,
+   rendu en une seule couche rose pâle visible à tous les niveaux de zoom. */
+const roseRenderer = L.canvas({ padding:0.3 });
 async function loadOverlay(){
-  if (map.getZoom() < CONFIG.OVERLAY_MIN_ZOOM) return;
-  const b = map.getBounds();
-  const key = [b.getWest(),b.getSouth(),b.getEast(),b.getNorth()]
-              .map(v=>v.toFixed(3)).join(",");
-  if (loadedKeys.has(key)) return;
-  loadedKeys.add(key);
-
-  // Filtre CQL : partition + prescription bande d'accès interdite + emprise.
-  const cql = `partition='${CONFIG.PARTITION}' AND typepsc='28' AND txt='NON' AND BBOX(the_geom,` +
-              `${b.getWest()},${b.getSouth()},${b.getEast()},${b.getNorth()},'EPSG:4326')`;
-  const url = CONFIG.WFS + "?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature" +
-              "&TYPENAMES=wfs_du:prescription_surf&OUTPUTFORMAT=application/json" +
-              "&SRSNAME=EPSG:4326&COUNT=1500&CQL_FILTER=" + encodeURIComponent(cql);
+  const cql = `partition='${CONFIG.PARTITION}' AND typepsc='28' AND txt='NON'`;
+  const base = CONFIG.WFS + "?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature" +
+               "&TYPENAMES=wfs_du:prescription_surf&OUTPUTFORMAT=application/json" +
+               "&SRSNAME=EPSG:4326&SORTBY=gid&COUNT=5000" +
+               "&CQL_FILTER=" + encodeURIComponent(cql);
+  const seen = new Set();
+  const feats = [];
   try{
-    const r = await fetch(url);
-    if (!r.ok) throw new Error(r.status);
-    const gj = await r.json();
-    const feats = (gj.features||[]).filter(f => isBandePsc(f.properties) && pscTxt(f.properties) === "NON");
-    if (feats.length){
-      L.geoJSON({type:"FeatureCollection",features:feats}, {
-        style:roseStyle, interactive:false
-      }).addTo(overlayGroup);
+    for (let start = 0; ; start += 5000){
+      const r = await fetch(base + "&STARTINDEX=" + start);
+      if (!r.ok) throw new Error(r.status);
+      const gj = await r.json();
+      const page = gj.features || [];
+      for (const f of page){
+        const gid = f.properties?.gid ?? f.id;
+        if (seen.has(gid)) continue;
+        seen.add(gid);
+        if (isBandePsc(f.properties) && pscTxt(f.properties) === "NON") feats.push(f);
+      }
+      if (page.length < 5000) break;
     }
-  }catch(e){ console.warn("Chargement WFS zonage impossible :", e); }
+    if (feats.length){
+      overlayGroup.clearLayers();
+      L.geoJSON({type:"FeatureCollection",features:feats}, {
+        style: roseStyle, interactive:false, renderer: roseRenderer
+      }).addTo(overlayGroup);
+      console.log("Zones bande d'accès interdite chargées :", feats.length);
+    }
+  }catch(e){ console.warn("Chargement WFS des interdictions impossible :", e); }
 }
-map.on("moveend", loadOverlay);
+loadOverlay();
 map.on("click", e => diagnose(e.latlng.lng, e.latlng.lat, null));
 
-/* ---------- Autocomplétion BAN ---------- */
+/* ---------- Autocomplétion ---------- */
 let tAuto;
 $("addr").addEventListener("input", () => {
   clearTimeout(tAuto);
   const q = $("addr").value.trim();
-  if (q.length < 4){ $("sugg").classList.remove("open"); return; }
+  if (q.length < 3){ $("sugg").classList.remove("open"); return; }
   tAuto = setTimeout(async () => {
-    try{
-      const r = await fetch(CONFIG.BAN + "?limit=6&lat=44.85&lon=-0.58&q=" + encodeURIComponent(q));
-      const d = await r.json();
-      const box = $("sugg"); box.innerHTML = "";
-      (d.features||[]).forEach(f => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.innerHTML = f.properties.name +
-          '<span class="ctx">' + f.properties.postcode + " " + f.properties.city + "</span>";
-        b.onclick = () => {
-          $("addr").value = f.properties.label;
-          box.classList.remove("open");
-          diagnose(f.geometry.coordinates[0], f.geometry.coordinates[1], f.properties);
-        };
-        box.appendChild(b);
-      });
-      box.classList.toggle("open", (d.features||[]).length > 0);
-    }catch(e){ /* silencieux */ }
+    const feats = await geocode(q, 6);
+    const box = $("sugg"); box.innerHTML = "";
+    feats.forEach(f => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.innerHTML = f.properties.name +
+        '<span class="ctx">' + (f.properties.postcode||"") + " " + (f.properties.city||"") + "</span>";
+      b.onclick = () => {
+        $("addr").value = f.properties.label;
+        box.classList.remove("open");
+        diagnose(f.geometry.coordinates[0], f.geometry.coordinates[1], f.properties);
+      };
+      box.appendChild(b);
+    });
+    box.classList.toggle("open", feats.length > 0);
   }, 250);
 });
 document.addEventListener("click", e => {
@@ -353,14 +396,11 @@ async function search(){
   const q = $("addr").value.trim();
   if (!q) return;
   setState("loading");
-  try{
-    const r = await fetch(CONFIG.BAN + "?limit=1&lat=44.85&lon=-0.58&q=" + encodeURIComponent(q));
-    const d = await r.json();
-    if (!d.features?.length) return showError("Adresse introuvable. Précisez la commune.");
-    const f = d.features[0];
-    $("addr").value = f.properties.label;
-    diagnose(f.geometry.coordinates[0], f.geometry.coordinates[1], f.properties);
-  }catch(e){ showError("Le service d'adresse est indisponible. Réessayez."); }
+  const feats = await geocode(q, 1);
+  if (!feats.length) return showError("Adresse introuvable. Précisez la commune.");
+  const f = feats[0];
+  $("addr").value = f.properties.label;
+  diagnose(f.geometry.coordinates[0], f.geometry.coordinates[1], f.properties);
 }
 
 /* ---------- Diagnostic au point ---------- */
@@ -376,9 +416,14 @@ async function diagnose(lon, lat, addrProps){
     ]);
 
     const zones = (zr.features||[]).filter(f => f.properties?.partition === CONFIG.PARTITION);
-    // Repli : si la partition configurée ne matche pas, on garde toutes les zones renvoyées
     const zone = zones[0] || (zr.features||[])[0];
-    const inBM = zones.length > 0;
+    // Appartenance à la métropole : par la commune (code INSEE), pas par le
+    // zonage — le centre de Bordeaux (ZPPAUP) est un trou dans la couche PLUi.
+    let cityInfo = addrProps?.citycode
+      ? { citycode: addrProps.citycode, city: addrProps.city }
+      : await reverseCitycode(lon, lat);
+    const inBM = !!cityInfo && CONFIG.COMMUNES.includes(String(cityInfo.citycode));
+    if (cityInfo?.city && addrProps == null) addrProps = { city: cityInfo.city };
 
     const parc = pr?.features?.[0];
     if (parc) resultGroup.addLayer(L.geoJSON(parc, {style:parcStyle}));
@@ -389,7 +434,7 @@ async function diagnose(lon, lat, addrProps){
     let verdict, lib = zone?.properties?.libelle || "—";
     const pscNon = bandes.find(f => pscTxt(f.properties) === "NON");
     const pscOui = bandes.find(f => pscTxt(f.properties) === "OUI");
-    if (!zr.features?.length || !inBM) verdict = "out";
+    if (!inBM) verdict = "out";
     else if (pscNon) verdict = "win";
     else if (pscOui) verdict = "no";
     else verdict = "other";
@@ -451,7 +496,7 @@ function renderResult(verdict, lib, zone, parc, addr){
     text  = CONFIG.TXT_NO;
   } else if (verdict === "other"){
     stamp = '<div class="stamp no">Zone non visée</div>';
-    text  = CONFIG.TXT_OTHER;
+    text  = (lib === "—") ? CONFIG.TXT_OTHER_SPR : CONFIG.TXT_OTHER;
   } else {
     stamp = '<div class="stamp out">Hors Bordeaux Métropole</div>';
     text  = CONFIG.TXT_OUT;
