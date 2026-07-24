@@ -231,10 +231,10 @@ const CONFIG = {
   // (DU_ + SIREN de l'EPCI). Vérifiable sur geoportail-urbanisme.gouv.fr.
   PARTITION: "DU_243300316",
 
-  // Règle de lecture des libellés de zones du PLUi 3.1 :
-  //   un « - » dans le libellé  → bandes d'accès INTERDITES  (ex. UM5-1L35)
-  //   une « * » dans le libellé → bandes d'accès AUTORISÉES  (ex. UP12*2L50)
-  // Aucun des deux → règle non codée dans le libellé (zones N, A, AU…).
+  // Source du verdict : couche GPU prescription_surf du PLUi,
+  // prescription « Constructibilité par nouvelle bande d'accès » (typepsc = 28).
+  //   txt = 'NON' → création de bande d'accès interdite (zones qui changent)
+  //   txt = 'OUI' → création de bande d'accès autorisée
 
   // Textes du verdict — à adapter selon le dispositif du jugement.
   TXT_WIN_TITLE: "Nouveaux droits à bâtir",
@@ -245,9 +245,9 @@ const CONFIG = {
   TXT_NO: "Votre parcelle se situe en zone {zone}, où la création de bandes d'accès " +
           "était déjà autorisée par le PLUi. Le jugement ne change rien pour votre " +
           "terrain — la desserte d'une construction en second rang y était déjà possible.",
-  TXT_OTHER: "Votre parcelle se situe en zone {zone}. Le libellé de cette zone ne code " +
-          "pas la règle des bandes d'accès : elle n'est pas visée par l'interdiction " +
-          "générale contestée. Vérifiez le règlement de zone pour connaître les " +
+  TXT_OTHER: "Votre parcelle se situe en zone {zone}. Aucune prescription « bande " +
+          "d'accès » du PLUi ne couvre ce point : elle n'est pas visée par " +
+          "l'interdiction contestée. Vérifiez le règlement de zone pour connaître les " +
           "conditions de desserte applicables.",
   TXT_OUT: "Cette adresse ne se situe pas dans le périmètre du PLUi de Bordeaux Métropole. " +
            "Le jugement ne concerne pas ce territoire.",
@@ -262,24 +262,13 @@ const CONFIG = {
 
 /* ===================================================================== */
 const $ = id => document.getElementById(id);
-// Statut bandes d'accès d'après le code de zone du plan de détail :
-// "-" → interdit (ex. UM5-1L35) · "*" → autorisé (ex. UP12*2L50) · sinon → non codé
-// Le symbole peut se trouver dans `libelle` ou `libelong` selon le versement GPU.
-function accessStatus(props){
-  if (!props) return "autre";
-  const candidates = [props.libelle, props.libelong].filter(Boolean);
-  for (const s of candidates){
-    // Cherche un token du type ZONE[-*]détail (UM5-1L35, UP12*2L50…)
-    const m = s.match(/[A-Z]{1,4}\d{0,2}[a-z]?([\-\*])\d?L?\d*/);
-    if (m) return m[1] === "-" ? "interdit" : "autorise";
-    // Repli : libellé compact contenant directement le symbole
-    if (/^[A-Z0-9]/.test(s) && !s.includes(" ")){
-      if (s.includes("-")) return "interdit";
-      if (s.includes("*")) return "autorise";
-    }
-  }
-  return "autre";
-}
+// Prescription surfacique « Constructibilité par nouvelle bande d'accès »
+// du PLUi de Bordeaux Métropole : typepsc = 28.
+//   txt = 'NON' → création de bande d'accès INTERDITE (la zone qui change)
+//   txt = 'OUI' → création de bande d'accès autorisée
+const isBandePsc = p => !!p && p.partition === CONFIG.PARTITION &&
+  (String(p.typepsc) === "28" || /bande d'acc/i.test(p.libelle || ""));
+const pscTxt = p => (p.txt || "").trim().toUpperCase();
 
 /* ---------- Carte ---------- */
 const map = L.map("map", { zoomControl:true }).setView(CONFIG.MAP_CENTER, CONFIG.MAP_ZOOM);
@@ -306,18 +295,17 @@ async function loadOverlay(){
   if (loadedKeys.has(key)) return;
   loadedKeys.add(key);
 
-  // Filtre CQL : partition + emprise. Le filtrage par libellé se fait côté client
-  // (les listes IN très longues fragilisent l'URL).
-  const cql = `partition='${CONFIG.PARTITION}' AND BBOX(the_geom,` +
+  // Filtre CQL : partition + prescription bande d'accès interdite + emprise.
+  const cql = `partition='${CONFIG.PARTITION}' AND typepsc='28' AND txt='NON' AND BBOX(the_geom,` +
               `${b.getWest()},${b.getSouth()},${b.getEast()},${b.getNorth()},'EPSG:4326')`;
   const url = CONFIG.WFS + "?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature" +
-              "&TYPENAMES=wfs_du:zone_urba&OUTPUTFORMAT=application/json" +
+              "&TYPENAMES=wfs_du:prescription_surf&OUTPUTFORMAT=application/json" +
               "&SRSNAME=EPSG:4326&COUNT=1500&CQL_FILTER=" + encodeURIComponent(cql);
   try{
     const r = await fetch(url);
     if (!r.ok) throw new Error(r.status);
     const gj = await r.json();
-    const feats = (gj.features||[]).filter(f => accessStatus(f.properties) === "interdit");
+    const feats = (gj.features||[]).filter(f => isBandePsc(f.properties) && pscTxt(f.properties) === "NON");
     if (feats.length){
       L.geoJSON({type:"FeatureCollection",features:feats}, {
         style:roseStyle, interactive:false
@@ -381,8 +369,9 @@ async function diagnose(lon, lat, addrProps){
   resultGroup.clearLayers();
   const geom = encodeURIComponent(JSON.stringify({type:"Point",coordinates:[lon,lat]}));
   try{
-    const [zr, pr] = await Promise.all([
+    const [zr, pscr, pr] = await Promise.all([
       fetch(CONFIG.APICARTO + "/gpu/zone-urba?geom=" + geom).then(r=>r.json()),
+      fetch(CONFIG.APICARTO + "/gpu/prescription-surf?geom=" + geom).then(r=>r.json()).catch(()=>({features:[]})),
       fetch(CONFIG.APICARTO + "/cadastre/parcelle?geom=" + geom).then(r=>r.json()).catch(()=>null)
     ]);
 
@@ -394,16 +383,22 @@ async function diagnose(lon, lat, addrProps){
     const parc = pr?.features?.[0];
     if (parc) resultGroup.addLayer(L.geoJSON(parc, {style:parcStyle}));
 
-    let verdict, lib = zone?.properties?.libelle || "—";
-    if (zone) console.log("Propriétés de la zone GPU :", zone.properties);
-    if (!zr.features?.length || !inBM) verdict = "out";
-    else {
-      const st = accessStatus(zone?.properties);
-      verdict = st === "interdit" ? "win" : (st === "autorise" ? "no" : "other");
-    }
+    const bandes = (pscr.features||[]).filter(f => isBandePsc(f.properties));
+    if (bandes.length) console.log("Prescriptions bande d'accès :", bandes.map(f=>f.properties));
 
-    if (zone && verdict !== "out"){
-      resultGroup.addLayer(L.geoJSON(zone, {style: verdict==="win" ? zoneStyleWin : zoneStyleNo}));
+    let verdict, lib = zone?.properties?.libelle || "—";
+    const pscNon = bandes.find(f => pscTxt(f.properties) === "NON");
+    const pscOui = bandes.find(f => pscTxt(f.properties) === "OUI");
+    if (!zr.features?.length || !inBM) verdict = "out";
+    else if (pscNon) verdict = "win";
+    else if (pscOui) verdict = "no";
+    else verdict = "other";
+
+    const pscShown = pscNon || pscOui;
+    if (pscShown){
+      resultGroup.addLayer(L.geoJSON(pscShown, {style: verdict==="win" ? zoneStyleWin : zoneStyleNo}));
+    } else if (zone && verdict !== "out"){
+      resultGroup.addLayer(L.geoJSON(zone, {style: zoneStyleNo}));
     }
     const marker = L.circleMarker([lat,lon], {
       radius:7, color:"#182130", weight:2,
